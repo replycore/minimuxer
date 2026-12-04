@@ -248,13 +248,28 @@ actor DeviceConnectionManager {
                ip != "255.255.255.255",     // reject broadcast  addr (not unicast connectable)
               !ip.hasPrefix("127."),        // reject localhost  addr (not preferred coz ourself)
               !ip.hasPrefix("224."),        // reject multicast  addr (not unicast connectable)
-              !ip.hasPrefix("239.") else    // private multicast addr (not unicast connectable)
+              !ip.hasPrefix("239."),        // private multicast addr (not unicast connectable)
+              !isCGNATAddress(ip) else      // reject CGNAT 100.64.0.0/10 (carrier NAT / mesh VPN: accepts TCP but does not speak the loopback protocol)
         {
             return false
         }
         // Reject self-addresses
         let isSelf = tunnel.interfaceAddresses.v4.contains { $0.host == ip }
         return !isSelf
+    }
+
+    /// 100.64.0.0/10 (RFC 6598 shared address space): first octet 100,
+    /// second octet 64-127. Used by carrier-grade NAT and mesh VPNs.
+    /// Such a peer accepts a TCP probe but never speaks the loopback
+    /// protocol, so picking it breaks the tunnel with an early EOF.
+    private static func isCGNATAddress(_ ip: String) -> Bool {
+        let parts = ip.split(separator: ".")
+        guard parts.count == 4,
+              let first = Int(parts[0]), first == 100,
+              let second = Int(parts[1]), (64...127).contains(second) else {
+            return false
+        }
+        return true
     }
 
     private static func resolveCandidatePeers(for tunnel: TunnelNetInfo) -> [CandidatePeer] {
