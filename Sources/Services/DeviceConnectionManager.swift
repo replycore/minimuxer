@@ -63,14 +63,20 @@ actor DeviceConnectionManager {
         connectionConfigCache?.getConnectionMode() ?? .notConfigured
     }
 
-    private func tcpProbe(_ ip: String?) async -> Bool {
+    /// Probe window used only while deriving the loopback peer. The
+    /// first response can be slow under cellular, so this is longer
+    /// than the shared default probe timeout (250 ms).
+    private static let derivationProbeTimeoutMs = 2000
+
+    private func tcpProbe(_ ip: String?, timeoutMs: Int? = nil) async -> Bool {
         guard let ip, !ip.isEmpty else {
             debugLog("[minimuxer] [iface] tcpProbe skipped — IP is nil or empty")
             return false
         }
+        let timeout = timeoutMs ?? deviceProbeTimeout
         let currentProtocol = gateway.pairingFileType
         let currentPort = gateway.servicePort
-        var reachable = NetworkUtils.testTCP(ip: ip, port: currentPort, timeoutMs: deviceProbeTimeout)
+        var reachable = NetworkUtils.testTCP(ip: ip, port: currentPort, timeoutMs: timeout)
 
         if !reachable, let resolver = connectionConfigCache?.resolveServicePort {
             let current = ServicePort(protocolType: currentProtocol, port: currentPort)
@@ -78,7 +84,7 @@ actor DeviceConnectionManager {
 
             if resolved.port != currentPort {
                 // retry probe after resolving new target port
-                let newPortReachable = NetworkUtils.testTCP(ip: ip, port: resolved.port, timeoutMs: deviceProbeTimeout)
+                let newPortReachable = NetworkUtils.testTCP(ip: ip, port: resolved.port, timeoutMs: timeout)
                 if newPortReachable {
                     gateway.setPort(resolved.port, for: currentProtocol)
                     reachable = true
@@ -87,6 +93,16 @@ actor DeviceConnectionManager {
         }
         debugLog("[minimuxer] [iface] tcpProbe \(ip):\(gateway.servicePort) (protocol: .\(gateway.pairingFileType)) -> \(reachable ? "reachable" : "unreachable")")
         return reachable
+    }
+
+    /// Derivation probe: a longer window than the default probe, with
+    /// one retry. The loopback's first response under cellular can be
+    /// slow to arrive (tunnel wake-up), and a single short probe
+    /// reports the peer as unreachable even though the daemon is
+    /// listening. (needs proper testing)
+    private func derivationTcpProbe(_ ip: String) async -> Bool {
+        if await tcpProbe(ip, timeoutMs: Self.derivationProbeTimeoutMs) { return true }
+        return await tcpProbe(ip, timeoutMs: Self.derivationProbeTimeoutMs)
     }
 
     @discardableResult
@@ -206,11 +222,31 @@ actor DeviceConnectionManager {
     static func resolveCandidateTunnels(from interfaces: Set<NetInfo>) -> [TunnelNetInfo] {
         interfaces
             .compactMap { $0 as? TunnelNetInfo }
-            .filter { 
-                $0.tunnelType == .utun && 
-                !$0.interfaceAddresses.v4.isEmpty && $0.interfaceAddresses.v6.isEmpty 
+            .filter {
+                $0.tunnelType == .utun &&
+                !$0.interfaceAddresses.v4.isEmpty &&
+                // A link-local IPv6 address (fe80::) is auto-assigned on
+                // every interface and is never used as a peer candidate,
+                // so it must not exclude the whole tunnel. Only a
+                // non-link-local IPv6 address excludes it.
+                !$0.interfaceAddresses.v6.contains { address in !isLinkLocalIPv6(address) }
             }
             .sorted { $0.name < $1.name }
+    }
+
+    /// First utun interface carrying an IPv4 address, regardless of its
+    /// IPv6 addresses. Used only as the anchor for the 10.7.0.1 fallback
+    /// when route-table derivation yields no candidates at all.
+    static func firstUtunTunnel(from interfaces: Set<NetInfo>) -> TunnelNetInfo? {
+        interfaces
+            .compactMap { $0 as? TunnelNetInfo }
+            .filter { $0.tunnelType == .utun && !$0.interfaceAddresses.v4.isEmpty }
+            .sorted { $0.name < $1.name }
+            .first
+    }
+
+    private static func isLinkLocalIPv6(_ address: String) -> Bool {
+        address.lowercased().hasPrefix("fe80:")
     }
 
     static func resolveCandidatePeers(from interfaces: Set<NetInfo>) -> [CandidatePeer] {
@@ -219,13 +255,23 @@ actor DeviceConnectionManager {
 
     private func resolveLocalVPNTunnel(from interfaces: Set<NetInfo>) async -> (tunnel: TunnelNetInfo?, candidatePeer: CandidatePeer?, isReachable: Bool) {
         // pick all candidate peer ips
-        let candidates = Self.resolveCandidatePeers(from: interfaces)
+        var candidates = Self.resolveCandidatePeers(from: interfaces)
+        if candidates.isEmpty {
+            // Fallback: when the route table yields no peer candidate but
+            // a utun tunnel is up, the loopback peer is 10.7.0.1 by
+            // convention. Probe it directly instead of reporting the
+            // tunnel as missing.
+            if let tunnel = Self.firstUtunTunnel(from: interfaces) {
+                candidates = [CandidatePeer(tunnel: tunnel, ip: "10.7.0.1", mask: "255.255.255.255")]
+                debugLog("[minimuxer] [iface] no derived peer candidates — falling back to 10.7.0.1 on \(tunnel.name)")
+            }
+        }
         guard !candidates.isEmpty else { return (nil, nil, false) }
 
         // parallelized tcp service port probing on all candidate ips
         let resolved = await withTaskGroup(of: CandidatePeer?.self, returning: CandidatePeer?.self) { group in
             for candidate in candidates {
-                group.addTask { await self.tcpProbe(candidate.ip) ? candidate : nil }
+                group.addTask { await self.derivationTcpProbe(candidate.ip) ? candidate : nil }
             }
             for await case let candidate? in group {
                 group.cancelAll()
