@@ -19,6 +19,11 @@ actor DeviceEndpoint {
 
     private var ipAddr: String? = nil
 
+    /// Whether update() has ever run. Distinguishes an endpoint that
+    /// was never initialized from one that was initialized and later
+    /// cleared (used by the structured readiness error).
+    private var everInitialized = false
+
     init(deviceProvider: DeviceProvider) {
         self.deviceProvider = deviceProvider
     }
@@ -30,6 +35,7 @@ actor DeviceEndpoint {
 
     func update(_ newIP: String) {
         ipAddr = newIP
+        everInitialized = true
         self.gateway.setDeviceEndpointIp(newIP)
         verboseLog("[minimuxer] device endpoint updated -> \(newIP)")
     }
@@ -42,5 +48,9 @@ actor DeviceEndpoint {
 
     var isInitialized: Bool {
         ipAddr != nil
+    }
+
+    var wasEverInitialized: Bool {
+        everInitialized
     }
 }

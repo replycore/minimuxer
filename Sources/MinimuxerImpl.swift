@@ -175,7 +175,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
             switch connectionMode {
                 case .localVPN:
                     debugLog("[minimuxer] minimuxer not ready: tunnel peer IP not available despite tunnel iface being present")
-                    return .failure(.noDevice("VPN tunnel iface is up but tunnel peer IP is not yet reachable — VPN may not be routing device traffic correctly. Cause: \(error.localizedDescription)"))
+                    return .failure(.noDevice(await self.localVPNEndpointError(underlying: error)))
                 case .remoteServer:
                     debugLog("[minimuxer] minimuxer not ready: remote endpoint IP is not configured or reachable")
                     return .failure(.noDevice("Remote endpoint IP is not configured or reachable. Cause: \(error.localizedDescription)"))
@@ -183,8 +183,13 @@ final internal class MinimuxerImpl: MinimuxerAPI {
                     return .failure(connectionNotConfiguredError())
             }
         }
-        
-        let peerReachable = testDeviceConnection(ifaddr: deviceIp)
+
+        // Readiness re-check must not use a shorter window than the
+        // derivation probe: the first response can be slow under
+        // cellular. The user-facing probe-timeout setting is left
+        // untouched — this only raises the floor used here.
+        let readinessProbeTimeoutMs = max(self.deviceProbeTimeout, DeviceConnectionManager.derivationProbeTimeoutMs)
+        let peerReachable = testDeviceConnection(ifaddr: deviceIp, timeout: readinessProbeTimeoutMs)
         if !peerReachable {
             switch connectionMode {
                 case .localVPN:
@@ -266,6 +271,49 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         let modes: [DeviceConnectionMode] = [.localVPN, .remoteServer]
         debugLog("[minimuxer] minimuxer not ready: connection mode not configured. Supported modes: \(modes)")
         return MinimuxerError.connectionModeNotConfigured("Connection mode not configured. Supported modes: \(modes)")
+    }
+
+    /// Structured diagnosis for a localVPN endpoint that never got an
+    /// IP, replacing the blanket "peer not yet reachable" message.
+    /// Distinguishes never-initialized vs cleared-after-init vs a
+    /// fallback that never ran vs a probe that timed out, and reports
+    /// the state the diagnosis was based on.
+    private func localVPNEndpointError(underlying error: Error) async -> String {
+        let everInitialized = await self.endpoint.wasEverInitialized
+        let vpnIface = await self.connectionManager.vpnIface
+        let derivedPeerIp = await self.connectionManager.derivedPeerIp
+        let derivedReachable = await self.connectionManager.isDerivedPeerIpReachable
+        let overridePeerIp = await self.connectionManager.overridePeerIp
+        let overrideReachable = await self.connectionManager.isOverridePeerIpReachable
+        let fallbackAttempted = await self.connectionManager.fallbackAttempted
+        let fallbackReachable = await self.connectionManager.fallbackReachable
+        let probeTimeoutMs = max(self.deviceProbeTimeout, DeviceConnectionManager.derivationProbeTimeoutMs)
+
+        let state: String
+        let cause: String
+        if !everInitialized {
+            state = "never-initialized"
+            if let overridePeerIp = overridePeerIp, !overridePeerIp.isEmpty {
+                cause = overrideReachable
+                    ? "override peer \(overridePeerIp) probed reachable but endpoint was never updated"
+                    : "override peer \(overridePeerIp) probe failed (timeout \(probeTimeoutMs)ms)"
+            } else if fallbackAttempted {
+                cause = fallbackReachable
+                    ? "10.7.0.1 fallback probed reachable but endpoint was never updated"
+                    : "10.7.0.1 fallback probe failed on every utun interface (timeout \(probeTimeoutMs)ms)"
+            } else if let derivedPeerIp = derivedPeerIp {
+                cause = derivedReachable
+                    ? "derived peer \(derivedPeerIp) probed reachable but endpoint was never updated"
+                    : "derived peer \(derivedPeerIp) probe failed (timeout \(probeTimeoutMs)ms)"
+            } else {
+                cause = "peer derivation found no candidate and the 10.7.0.1 fallback did not run (no utun anchor in scanned interfaces)"
+            }
+        } else {
+            state = "cleared-after-init"
+            cause = "endpoint was initialized before and has since been cleared (network change or failed refresh)"
+        }
+
+        return "DeviceEndpointNotInitialized (mode=localVPN, state=\(state), utun=\(vpnIface?.name ?? "nil"), derivedPeer=\(derivedPeerIp ?? "nil") (reachable=\(derivedReachable)), overridePeer=\(overridePeerIp ?? "nil") (reachable=\(overrideReachable)), fallbackAttempted=\(fallbackAttempted), fallbackReachable=\(fallbackReachable), lastProbeTimeoutMs=\(probeTimeoutMs), cause: \(cause). Underlying: \(error.localizedDescription))"
     }
     
     

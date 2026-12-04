@@ -29,6 +29,12 @@ actor DeviceConnectionManager {
     var overridePeerIp: String?
     var isOverridePeerIpReachable = false
 
+    /// Last loopback-peer derivation outcome, for diagnostics: whether
+    /// route-table derivation found no candidates and the 10.7.0.1
+    /// fallback ran, and whether any fallback probe succeeded.
+    var fallbackAttempted = false
+    var fallbackReachable = false
+
     // remote server params
     var remoteServerIp: String?
     var isRemoteServerIpReachable = false
@@ -63,10 +69,13 @@ actor DeviceConnectionManager {
         connectionConfigCache?.getConnectionMode() ?? .notConfigured
     }
 
-    /// Probe window used only while deriving the loopback peer. The
-    /// first response can be slow under cellular, so this is longer
-    /// than the shared default probe timeout (250 ms).
-    private static let derivationProbeTimeoutMs = 2000
+    /// Probe window for deriving the loopback peer and for the
+    /// readiness/endpoint probes. The first response can be slow
+    /// under cellular, so this is longer than the shared default
+    /// probe timeout (250 ms). It is a floor, not a replacement:
+    /// the user-facing probe-timeout setting keeps its semantics
+    /// and a larger user value still wins.
+    static let derivationProbeTimeoutMs = 2000
 
     private func tcpProbe(_ ip: String?, timeoutMs: Int? = nil) async -> Bool {
         guard let ip, !ip.isEmpty else {
@@ -100,7 +109,8 @@ actor DeviceConnectionManager {
     /// slow to arrive (tunnel wake-up), and a single short probe
     /// reports the peer as unreachable even though the daemon is
     /// listening. (needs proper testing)
-    private func derivationTcpProbe(_ ip: String) async -> Bool {
+    private func derivationTcpProbe(_ ip: String?) async -> Bool {
+        guard let ip, !ip.isEmpty else { return false }
         if await tcpProbe(ip, timeoutMs: Self.derivationProbeTimeoutMs) { return true }
         return await tcpProbe(ip, timeoutMs: Self.derivationProbeTimeoutMs)
     }
@@ -137,7 +147,11 @@ actor DeviceConnectionManager {
 
                 let rawOverrideIp = connectionConfigCache?.getOverrideTunnelPeerIp()
                 overridePeerIp = (rawOverrideIp?.isEmpty ?? true) ? nil : rawOverrideIp
-                isOverridePeerIpReachable = await tcpProbe(overridePeerIp)
+                // Same 2s + retry window as derivation: the first
+                // response under cellular is often slower than the
+                // 250ms default, and a short probe here would clear
+                // a working override peer.
+                isOverridePeerIpReachable = await derivationTcpProbe(overridePeerIp)
             
                 let isOverrideIpUnchanged = lastOverrideIp == overridePeerIp
                 let isDerivedIpUnchanged = lastDerivedPeer == derivedPeerIp && lastDerivedPeerMask == derivedPeerSubnetMask
@@ -183,7 +197,10 @@ actor DeviceConnectionManager {
             case .remoteServer:
                 let rawServerIp = connectionConfigCache?.getRemoteServerIp()
                 let serverIp = (rawServerIp?.isEmpty ?? true) ? nil : rawServerIp
-                let reachable = await tcpProbe(serverIp)
+                // Same 2s + retry window as derivation (see override
+                // probe above): the first response under cellular is
+                // often slower than the 250ms default.
+                let reachable = await derivationTcpProbe(serverIp)
                 if self.lastConnectionMode == connectionMode && serverIp == remoteServerIp && reachable == isRemoteServerIpReachable {
                     debugLog("[minimuxer] [iface] no remote server state changes detected, skipping refresh")
                     return false
@@ -234,15 +251,23 @@ actor DeviceConnectionManager {
             .sorted { $0.name < $1.name }
     }
 
-    /// First utun interface carrying an IPv4 address, regardless of its
-    /// IPv6 addresses. Used only as the anchor for the 10.7.0.1 fallback
-    /// when route-table derivation yields no candidates at all.
-    static func firstUtunTunnel(from interfaces: Set<NetInfo>) -> TunnelNetInfo? {
+    /// Every utun interface that is up, sorted by name, with no
+    /// address requirement. 10.7.0.1 is a fixed loopback address and
+    /// does not depend on the utun's own addresses, so the fallback
+    /// anchor must not be gated on IPv4 (unlike auto-derivation,
+    /// which still needs it — see resolveCandidateTunnels).
+    static func utunTunnels(from interfaces: Set<NetInfo>) -> [TunnelNetInfo] {
         interfaces
             .compactMap { $0 as? TunnelNetInfo }
-            .filter { $0.tunnelType == .utun && !$0.interfaceAddresses.v4.isEmpty }
+            .filter { $0.tunnelType == .utun && $0.isUp }
             .sorted { $0.name < $1.name }
-            .first
+    }
+
+    /// First utun interface that is up, regardless of its addresses.
+    /// Used only as the anchor for the 10.7.0.1 fallback when
+    /// route-table derivation yields no candidates at all.
+    static func firstUtunTunnel(from interfaces: Set<NetInfo>) -> TunnelNetInfo? {
+        utunTunnels(from: interfaces).first
     }
 
     private static func isLinkLocalIPv6(_ address: String) -> Bool {
@@ -254,17 +279,30 @@ actor DeviceConnectionManager {
     }
 
     private func resolveLocalVPNTunnel(from interfaces: Set<NetInfo>) async -> (tunnel: TunnelNetInfo?, candidatePeer: CandidatePeer?, isReachable: Bool) {
+        fallbackAttempted = false
+        fallbackReachable = false
+
         // pick all candidate peer ips
-        var candidates = Self.resolveCandidatePeers(from: interfaces)
+        let candidates = Self.resolveCandidatePeers(from: interfaces)
         if candidates.isEmpty {
             // Fallback: when the route table yields no peer candidate but
             // a utun tunnel is up, the loopback peer is 10.7.0.1 by
             // convention. Probe it directly instead of reporting the
-            // tunnel as missing.
-            if let tunnel = Self.firstUtunTunnel(from: interfaces) {
-                candidates = [CandidatePeer(tunnel: tunnel, ip: "10.7.0.1", mask: "255.255.255.255")]
-                debugLog("[minimuxer] [iface] no derived peer candidates — falling back to 10.7.0.1 on \(tunnel.name)")
+            // tunnel as missing. With several utun interfaces, try
+            // each in name order until one answers.
+            let fallbackTunnels = Self.utunTunnels(from: interfaces)
+            if !fallbackTunnels.isEmpty {
+                fallbackAttempted = true
+                for tunnel in fallbackTunnels {
+                    let candidate = CandidatePeer(tunnel: tunnel, ip: "10.7.0.1", mask: "255.255.255.255")
+                    debugLog("[minimuxer] [iface] no derived peer candidates — falling back to 10.7.0.1 on \(tunnel.name)")
+                    if await derivationTcpProbe(candidate.ip) {
+                        fallbackReachable = true
+                        return (tunnel, candidate, true)
+                    }
+                }
             }
+            return (nil, nil, false)
         }
         guard !candidates.isEmpty else { return (nil, nil, false) }
 

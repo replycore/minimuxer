@@ -92,9 +92,16 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
         let manager = self.connectionManager
         verboseLog("[minimuxer] [net] refreshing interfaces list and peers")
         let ifacesChanged = await manager.refresh()
-        
-        guard ifacesChanged else {
+
+        // No state change normally means there is nothing to re-apply —
+        // except when the endpoint was never initialized (or was
+        // cleared): then the cached usable peer still needs to be
+        // applied instead of returning early.
+        if !ifacesChanged, await endpoint.isInitialized {
             return
+        }
+        if !ifacesChanged {
+            debugLog("[minimuxer] [net] no interface state changes detected, but endpoint is not initialized — re-applying cached peer")
         }
         
         let connectionMode = await manager.getPreferredConnectionMode()
