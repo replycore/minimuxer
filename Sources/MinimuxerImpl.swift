@@ -62,7 +62,15 @@ final internal class MinimuxerImpl: MinimuxerAPI {
 
         self.network.onNetworkChanged = { [weak self] in
             guard let self = self else { return }
-            let readyResult = await self.isReady()
+            // Loopback-only verdict, same as isMinimuxerReady():
+            // Wi-Fi is not part of readiness — with the Loon
+            // loopback the refresh works over cellular too, so a
+            // missing Wi-Fi interface must not publish "not ready"
+            // (which would turn the Apps-tab pill red) when the
+            // loopback (10.7.0.1) is fine. The default
+            // withNetworkCheck: true would fail here on cellular
+            // data and falsely report the loopback as broken.
+            let readyResult = await self.isReady(withNetworkCheck: false)
             debugLog("[minimuxer] [net] publishing status update to subscribers")
             self.statusSubject.send(readyResult)
         }
