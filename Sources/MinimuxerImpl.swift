@@ -188,8 +188,11 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         // derivation probe: the first response can be slow under
         // cellular. The user-facing probe-timeout setting is left
         // untouched — this only raises the floor used here.
+        // The probe itself is retried: a single miss (tunnel
+        // wake-up, route flap) must not fail readiness when the
+        // daemon is listening.
         let readinessProbeTimeoutMs = max(self.deviceProbeTimeout, DeviceConnectionManager.derivationProbeTimeoutMs)
-        let peerReachable = testDeviceConnection(ifaddr: deviceIp, timeout: readinessProbeTimeoutMs)
+        let peerReachable = await testDeviceConnectionWithRetry(ifaddr: deviceIp, timeout: readinessProbeTimeoutMs)
         if !peerReachable {
             switch connectionMode {
                 case .localVPN:
@@ -287,6 +290,8 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         let overrideReachable = await self.connectionManager.isOverridePeerIpReachable
         let fallbackAttempted = await self.connectionManager.fallbackAttempted
         let fallbackReachable = await self.connectionManager.fallbackReachable
+        let consecutiveFailures = await self.connectionManager.consecutivePeerFailures
+        let lastKnownGoodPeerIp = await self.connectionManager.lastKnownGoodPeerIp
         let probeTimeoutMs = max(self.deviceProbeTimeout, DeviceConnectionManager.derivationProbeTimeoutMs)
 
         let state: String
@@ -310,10 +315,10 @@ final internal class MinimuxerImpl: MinimuxerAPI {
             }
         } else {
             state = "cleared-after-init"
-            cause = "endpoint was initialized before and has since been cleared (network change or failed refresh)"
+            cause = "endpoint was initialized before and has since been cleared after \(consecutiveFailures) consecutive refreshes without a reachable peer"
         }
 
-        return "DeviceEndpointNotInitialized (mode=localVPN, state=\(state), utun=\(vpnIface?.name ?? "nil"), derivedPeer=\(derivedPeerIp ?? "nil") (reachable=\(derivedReachable)), overridePeer=\(overridePeerIp ?? "nil") (reachable=\(overrideReachable)), fallbackAttempted=\(fallbackAttempted), fallbackReachable=\(fallbackReachable), lastProbeTimeoutMs=\(probeTimeoutMs), cause: \(cause). Underlying: \(error.localizedDescription))"
+        return "DeviceEndpointNotInitialized (mode=localVPN, state=\(state), utun=\(vpnIface?.name ?? "nil"), derivedPeer=\(derivedPeerIp ?? "nil") (reachable=\(derivedReachable)), overridePeer=\(overridePeerIp ?? "nil") (reachable=\(overrideReachable)), fallbackAttempted=\(fallbackAttempted), fallbackReachable=\(fallbackReachable), consecutiveFailures=\(consecutiveFailures), lastKnownGoodPeer=\(lastKnownGoodPeerIp ?? "nil"), lastProbeTimeoutMs=\(probeTimeoutMs), cause: \(cause). Underlying: \(error.localizedDescription))"
     }
     
     
@@ -423,6 +428,27 @@ final internal class MinimuxerImpl: MinimuxerAPI {
   
     func testDeviceConnection(ifaddr: String, timeout: Int) -> Bool {
         return NetworkUtils.testTCP(ip: ifaddr, port: self.gateway.servicePort, timeoutMs: timeout)
+    }
+
+    /// Readiness probe with retries: the TCP probe to the loopback
+    /// peer can miss once (tunnel wake-up, route flap) even though
+    /// the daemon is listening, and a single miss must not fail
+    /// readiness. Retry a few times, ~250ms apart, before giving
+    /// up. The per-attempt timeout is unchanged (2s floor).
+    /// (needs proper testing)
+    private func testDeviceConnectionWithRetry(ifaddr: String, timeout: Int) async -> Bool {
+        let attempts = 3
+        let retryDelayNanoseconds: UInt64 = 250_000_000
+        for attempt in 1...attempts {
+            if testDeviceConnection(ifaddr: ifaddr, timeout: timeout) {
+                return true
+            }
+            if attempt < attempts {
+                debugLog("[minimuxer] minimuxer readiness probe attempt \(attempt)/\(attempts) failed for \(ifaddr), retrying...")
+                try? await Task.sleep(nanoseconds: retryDelayNanoseconds)
+            }
+        }
+        return false
     }
 
     private func ensureDDIMounted() async throws(MinimuxerError) {

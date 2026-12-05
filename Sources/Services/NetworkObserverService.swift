@@ -93,18 +93,22 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
         verboseLog("[minimuxer] [net] refreshing interfaces list and peers")
         let ifacesChanged = await manager.refresh()
 
+        let connectionMode = await manager.getPreferredConnectionMode()
         // No state change normally means there is nothing to re-apply —
         // except when the endpoint was never initialized (or was
         // cleared): then the cached usable peer still needs to be
-        // applied instead of returning early.
-        if !ifacesChanged, await endpoint.isInitialized {
+        // applied instead of returning early. The early return also
+        // requires the cached peer to still be usable: when the peer
+        // is currently unavailable, the failure still has to be
+        // counted, or a sustained outage would never clear a stale
+        // endpoint (refresh() keeps returning "no change").
+        if !ifacesChanged, await endpoint.isInitialized, await manager.currentEffectivePeerIp() != nil {
             return
         }
         if !ifacesChanged {
-            debugLog("[minimuxer] [net] no interface state changes detected, but endpoint is not initialized — re-applying cached peer")
+            debugLog("[minimuxer] [net] no interface state changes detected, but endpoint is not initialized or peer is unavailable — re-evaluating endpoint")
         }
         
-        let connectionMode = await manager.getPreferredConnectionMode()
         switch connectionMode {
             case .notConfigured:
                 debugLog("[minimuxer] [net] connection mode not configured. skipping endpoint update...")
@@ -138,14 +142,12 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
                         self.proxyServer.notifyDeviceAttached(tunnelPeerIp: peer)
                     } else {
                         verboseLog("[minimuxer] [net] peer not available for \(info.name)")
-                        await self.endpoint.clear()
-                        self.proxyServer.notifyDeviceDetached()
+                        await self.handlePeerUnavailable()
                     }
 
                 } else {
                     verboseLog("[minimuxer] [net] no local VPN interface detected")
-                    await self.endpoint.clear()
-                    self.proxyServer.notifyDeviceDetached()
+                    await self.handlePeerUnavailable()
                 }
             
             case .remoteServer:
@@ -160,15 +162,31 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
                         await self.endpoint.update(remoteIp)
                         self.proxyServer.notifyDeviceAttached(tunnelPeerIp: remoteIp)
                     } else {
-                        await self.endpoint.clear()
-                        self.proxyServer.notifyDeviceDetached()
+                        await self.handlePeerUnavailable()
                     }
                 } else {
                     verboseLog("[minimuxer] [net] remote server endpoint unreachable")
-                    await self.endpoint.clear()
-                    self.proxyServer.notifyDeviceDetached()
+                    await self.handlePeerUnavailable()
                 }
             }
+    }
+
+    /// A refresh that found no reachable peer. A single transient
+    /// miss must not wipe a working endpoint: keep the existing
+    /// endpoint (and do not detach the proxy) until the peer has
+    /// failed several refreshes in a row. Only then clear it, so a
+    /// sustained outage still reports the endpoint as uninitialized
+    /// instead of holding a stale IP forever.
+    /// (needs proper testing)
+    private func handlePeerUnavailable() async {
+        let failures = await self.connectionManager.consecutivePeerFailures
+        if failures >= DeviceConnectionManager.peerFailureClearThreshold {
+            debugLog("[minimuxer] [net] peer unavailable for \(failures) consecutive refreshes — clearing endpoint")
+            await self.endpoint.clear()
+            self.proxyServer.notifyDeviceDetached()
+        } else {
+            debugLog("[minimuxer] [net] peer unavailable (consecutive failures: \(failures)/\(DeviceConnectionManager.peerFailureClearThreshold)) — keeping existing endpoint")
+        }
     }
     
     @discardableResult

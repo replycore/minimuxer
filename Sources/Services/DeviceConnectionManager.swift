@@ -35,6 +35,28 @@ actor DeviceConnectionManager {
     var fallbackAttempted = false
     var fallbackReachable = false
 
+    /// Last loopback peer that probed reachable, remembered across
+    /// refreshes so a transient derivation failure does not start
+    /// from zero: the next derivation re-probes it before reporting
+    /// no peer. All three are set together, only on a successful
+    /// probe. (needs proper testing)
+    var lastKnownGoodPeerIp: String?
+    var lastKnownGoodPeerMask: String?
+    var lastKnownGoodTunnel: TunnelNetInfo?
+
+    /// Consecutive refreshes in which no loopback peer probed
+    /// reachable (derived, override, or remote). Reset to 0 on any
+    /// success. The endpoint is only cleared once this reaches
+    /// peerFailureClearThreshold, so a single transient probe miss
+    /// cannot wipe a working endpoint.
+    var consecutivePeerFailures = 0
+
+    /// Endpoint-clear threshold: the endpoint survives a full
+    /// readiness retry cycle of failed refreshes and is only
+    /// cleared when the peer stays unreachable across several
+    /// consecutive refreshes.
+    static let peerFailureClearThreshold = 5
+
     // remote server params
     var remoteServerIp: String?
     var isRemoteServerIpReachable = false
@@ -67,6 +89,25 @@ actor DeviceConnectionManager {
     
     func getPreferredConnectionMode() -> DeviceConnectionMode {
         connectionConfigCache?.getConnectionMode() ?? .notConfigured
+    }
+
+    /// Effective loopback peer from the last refresh, without
+    /// re-scanning or re-probing: the override when one is set and
+    /// reachable, otherwise the derived peer when reachable (or the
+    /// remote server IP when reachable). Used to decide whether a
+    /// no-change refresh still needs to touch the endpoint.
+    func currentEffectivePeerIp() -> String? {
+        switch getPreferredConnectionMode() {
+            case .notConfigured:
+                return nil
+            case .localVPN:
+                if let overridePeerIp, !overridePeerIp.isEmpty {
+                    return isOverridePeerIpReachable ? overridePeerIp : nil
+                }
+                return isDerivedPeerIpReachable ? derivedPeerIp : nil
+            case .remoteServer:
+                return isRemoteServerIpReachable ? remoteServerIp : nil
+        }
     }
 
     /// Probe window for deriving the loopback peer and for the
@@ -152,6 +193,21 @@ actor DeviceConnectionManager {
                 // 250ms default, and a short probe here would clear
                 // a working override peer.
                 isOverridePeerIpReachable = await derivationTcpProbe(overridePeerIp)
+
+                // Track consecutive failures and remember the last
+                // reachable peer: a single transient miss must not
+                // clear the endpoint, and the next derivation must
+                // not start from zero. (needs proper testing)
+                if isDerivedPeerIpReachable || isOverridePeerIpReachable {
+                    consecutivePeerFailures = 0
+                } else {
+                    consecutivePeerFailures += 1
+                }
+                if isDerivedReachable, let candidatePeer {
+                    lastKnownGoodPeerIp = candidatePeer.ip
+                    lastKnownGoodPeerMask = candidatePeer.mask
+                    lastKnownGoodTunnel = resolvedTunnel
+                }
             
                 let isOverrideIpUnchanged = lastOverrideIp == overridePeerIp
                 let isDerivedIpUnchanged = lastDerivedPeer == derivedPeerIp && lastDerivedPeerMask == derivedPeerSubnetMask
@@ -201,6 +257,9 @@ actor DeviceConnectionManager {
                 // probe above): the first response under cellular is
                 // often slower than the 250ms default.
                 let reachable = await derivationTcpProbe(serverIp)
+                // Same consecutive-failure accounting as localVPN:
+                // a single transient miss must not clear the endpoint.
+                consecutivePeerFailures = reachable ? 0 : consecutivePeerFailures + 1
                 if self.lastConnectionMode == connectionMode && serverIp == remoteServerIp && reachable == isRemoteServerIpReachable {
                     debugLog("[minimuxer] [iface] no remote server state changes detected, skipping refresh")
                     return false
@@ -284,44 +343,65 @@ actor DeviceConnectionManager {
 
         // pick all candidate peer ips
         let candidates = Self.resolveCandidatePeers(from: interfaces)
-        if candidates.isEmpty {
-            // Fallback: when the route table yields no peer candidate but
-            // a utun tunnel is up, the loopback peer is 10.7.0.1 by
-            // convention. Probe it directly instead of reporting the
-            // tunnel as missing. With several utun interfaces, try
-            // each in name order until one answers.
-            let fallbackTunnels = Self.utunTunnels(from: interfaces)
-            if !fallbackTunnels.isEmpty {
-                fallbackAttempted = true
-                for tunnel in fallbackTunnels {
-                    let candidate = CandidatePeer(tunnel: tunnel, ip: "10.7.0.1", mask: "255.255.255.255")
-                    debugLog("[minimuxer] [iface] no derived peer candidates — falling back to 10.7.0.1 on \(tunnel.name)")
-                    if await derivationTcpProbe(candidate.ip) {
-                        fallbackReachable = true
-                        return (tunnel, candidate, true)
-                    }
+        if !candidates.isEmpty {
+            // parallelized tcp service port probing on all candidate ips
+            let resolved = await withTaskGroup(of: CandidatePeer?.self, returning: CandidatePeer?.self) { group in
+                for candidate in candidates {
+                    group.addTask { await self.derivationTcpProbe(candidate.ip) ? candidate : nil }
+                }
+                for await case let candidate? in group {
+                    group.cancelAll()
+                    return candidate
+                }
+                return nil
+            }
+
+            if let resolved {
+                return (resolved.tunnel, resolved, true)
+            }
+            // All route-derived candidates failed to answer. Do not
+            // give up yet: the loopback peer may still be reachable
+            // (transient probe miss) — fall through to the
+            // last-known-good peer and the 10.7.0.1 fallback below
+            // instead of reporting no peer.
+            debugLog("[minimuxer] [iface] all derived peer candidates failed to answer — trying last-known-good peer and 10.7.0.1 fallback")
+        }
+
+        let fallbackTunnels = Self.utunTunnels(from: interfaces)
+
+        // Last-known-good peer: the peer that probed reachable most
+        // recently. A transient derivation failure must not start
+        // from zero. Skipped when it is 10.7.0.1 and the fallback
+        // below will probe that same address anyway, and when it
+        // was already probed (and failed) as a candidate above.
+        // (needs proper testing)
+        if let lastIp = lastKnownGoodPeerIp, !lastIp.isEmpty,
+           !candidates.contains(where: { $0.ip == lastIp }),
+           !(lastIp == "10.7.0.1" && !fallbackTunnels.isEmpty) {
+            if await derivationTcpProbe(lastIp) {
+                if let anchor = Self.firstUtunTunnel(from: interfaces) ?? lastKnownGoodTunnel {
+                    debugLog("[minimuxer] [iface] last-known-good peer \(lastIp) answered — reusing it on \(anchor.name)")
+                    return (anchor, CandidatePeer(tunnel: anchor, ip: lastIp, mask: lastKnownGoodPeerMask), true)
                 }
             }
-            return (nil, nil, false)
         }
-        guard !candidates.isEmpty else { return (nil, nil, false) }
 
-        // parallelized tcp service port probing on all candidate ips
-        let resolved = await withTaskGroup(of: CandidatePeer?.self, returning: CandidatePeer?.self) { group in
-            for candidate in candidates {
-                group.addTask { await self.derivationTcpProbe(candidate.ip) ? candidate : nil }
+        // Fallback: when the route table yields no peer candidate (or
+        // none answers) but a utun tunnel is up, the loopback peer is
+        // 10.7.0.1 by convention. Probe it directly instead of
+        // reporting the tunnel as missing. With several utun
+        // interfaces, try each in name order until one answers.
+        if !fallbackTunnels.isEmpty {
+            fallbackAttempted = true
+            for tunnel in fallbackTunnels {
+                let candidate = CandidatePeer(tunnel: tunnel, ip: "10.7.0.1", mask: "255.255.255.255")
+                debugLog("[minimuxer] [iface] falling back to 10.7.0.1 on \(tunnel.name)")
+                if await derivationTcpProbe(candidate.ip) {
+                    fallbackReachable = true
+                    return (tunnel, candidate, true)
+                }
             }
-            for await case let candidate? in group {
-                group.cancelAll()
-                return candidate
-            }
-            return nil
         }
-
-        if let resolved {
-            return (resolved.tunnel, resolved, true)
-        }
-
         return (nil, nil, false)
     }
 
