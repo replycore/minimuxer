@@ -29,6 +29,21 @@ actor DeviceConnectionManager {
     var overridePeerIp: String?
     var isOverridePeerIpReachable = false
 
+    // Last peer that probed reachable, held across transient failures.
+    private var lastKnownGoodPeer: CandidatePeer?
+    private var lastKnownGoodTunnel: TunnelNetInfo?
+    private var consecutiveFailedRefreshes = 0
+    private static let maxConsecutiveFailedRefreshes = 5
+
+    /// True while we are holding the last-known-good peer after transient
+    /// probe failures (tunnel up, probe failed). refreshEndpoint must not
+    /// clear the endpoint in this state.
+    var isHoldingLastKnownPeer: Bool {
+        consecutiveFailedRefreshes > 0
+            && consecutiveFailedRefreshes < Self.maxConsecutiveFailedRefreshes
+            && lastKnownGoodPeer != nil
+    }
+
     // remote server params
     var remoteServerIp: String?
     var isRemoteServerIpReachable = false
@@ -72,6 +87,21 @@ actor DeviceConnectionManager {
         let currentPort = gateway.servicePort
         var reachable = NetworkUtils.testTCP(ip: ip, port: currentPort, timeoutMs: deviceProbeTimeout)
 
+        if !reachable {
+            // The raw probe is a single instant sample: a non-blocking
+            // connect() + one poll(). Under cellular the route to the
+            // tunnel peer flaps during interface churn, so a lone sample
+            // can fail fast (POLLERR in <25 ms in the 2026-12-05 log)
+            // while the loopback itself works. Confirm with a
+            // Network-framework probe before reporting the peer down:
+            // NWConnection evaluates the path through the VPN and waits
+            // for .ready instead of failing at the first routing error.
+            // Same pattern as EMProxyImpl.probeHost.
+            let nwResult = await NetworkUtils.probeTCPWithNWConnection(ip: ip, port: currentPort)
+            reachable = (nwResult == .reachable || nwResult == .refused)
+            debugLog("[minimuxer] [iface] tcpProbe \(ip):\(currentPort) raw probe failed, NWConnection probe -> \(nwResult)")
+        }
+
         if !reachable, let resolver = connectionConfigCache?.resolveServicePort {
             let current = ServicePort(protocolType: currentProtocol, port: currentPort)
             let resolved = await resolver(current)
@@ -113,10 +143,33 @@ actor DeviceConnectionManager {
                 interfacesCache = NetworkIfaceScanner.scan(quiet: quietScan)
                 
                 let (resolvedTunnel, candidatePeer, isDerivedReachable) = await resolveLocalVPNTunnel(from: interfacesCache)
-                vpnIface = resolvedTunnel
-                reportedPeerIp = resolvedTunnel?.linkLayerDestinationIP?.v4?.host
-                derivedPeerIp = candidatePeer?.ip
-                derivedPeerSubnetMask = candidatePeer?.mask
+                // A failed probe while the tunnel is up is a transient
+                // failure (route churn under cellular), not a disconnect:
+                // hold the last-known-good peer instead of reporting
+                // "no tunnel". Only a genuinely missing tunnel, or 5
+                // consecutive failed refreshes, clears it.
+                let holdingPeer: Bool
+                if isDerivedReachable {
+                    consecutiveFailedRefreshes = 0
+                    lastKnownGoodTunnel = resolvedTunnel
+                    lastKnownGoodPeer = candidatePeer
+                    holdingPeer = false
+                } else if resolvedTunnel != nil, lastKnownGoodPeer != nil,
+                          consecutiveFailedRefreshes + 1 < Self.maxConsecutiveFailedRefreshes {
+                    consecutiveFailedRefreshes += 1
+                    holdingPeer = true
+                } else {
+                    if !isDerivedReachable { consecutiveFailedRefreshes += 1 }
+                    if consecutiveFailedRefreshes >= Self.maxConsecutiveFailedRefreshes {
+                        lastKnownGoodPeer = nil
+                        lastKnownGoodTunnel = nil
+                    }
+                    holdingPeer = false
+                }
+                vpnIface = holdingPeer ? lastKnownGoodTunnel : resolvedTunnel
+                reportedPeerIp = vpnIface?.linkLayerDestinationIP?.v4?.host
+                derivedPeerIp = holdingPeer ? lastKnownGoodPeer?.ip : candidatePeer?.ip
+                derivedPeerSubnetMask = holdingPeer ? lastKnownGoodPeer?.mask : candidatePeer?.mask
                 isDerivedPeerIpReachable = isDerivedReachable
 
                 let rawOverrideIp = connectionConfigCache?.getOverrideTunnelPeerIp()
@@ -206,9 +259,14 @@ actor DeviceConnectionManager {
     static func resolveCandidateTunnels(from interfaces: Set<NetInfo>) -> [TunnelNetInfo] {
         interfaces
             .compactMap { $0 as? TunnelNetInfo }
-            .filter { 
-                $0.tunnelType == .utun && 
-                !$0.interfaceAddresses.v4.isEmpty && $0.interfaceAddresses.v6.isEmpty 
+            .filter {
+                $0.tunnelType == .utun &&
+                !$0.interfaceAddresses.v4.isEmpty &&
+                // A link-local IPv6 address (fe80::) is auto-assigned on
+                // every interface and is never used as a peer candidate,
+                // so it must not exclude the whole tunnel. Only a
+                // non-link-local IPv6 address excludes it.
+                !$0.interfaceAddresses.v6.contains { !$0.lowercased().hasPrefix("fe80:") }
             }
             .sorted { $0.name < $1.name }
     }
@@ -238,7 +296,10 @@ actor DeviceConnectionManager {
             return (resolved.tunnel, resolved, true)
         }
 
-        return (nil, nil, false)
+        // Probes failed but the tunnel is up: return the first
+        // candidate's tunnel so the caller can tell "tunnel up, probe
+        // failed" apart from "no tunnel". The peer stays nil.
+        return (candidates[0].tunnel, nil, false)
     }
 
     private static func isValidCandidatePeer(_ ip: String, for tunnel: TunnelNetInfo) -> Bool {

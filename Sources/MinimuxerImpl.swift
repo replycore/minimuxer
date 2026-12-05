@@ -184,7 +184,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
             }
         }
         
-        let peerReachable = testDeviceConnection(ifaddr: deviceIp)
+        let peerReachable = await testDeviceConnection(ifaddr: deviceIp)
         if !peerReachable {
             switch connectionMode {
                 case .localVPN:
@@ -373,8 +373,12 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         try await restartWith(pairingFile: pairingFile, op: "reinitializePairingData")
     }
   
-    func testDeviceConnection(ifaddr: String, timeout: Int) -> Bool {
-        return NetworkUtils.testTCP(ip: ifaddr, port: self.gateway.servicePort, timeoutMs: timeout)
+    func testDeviceConnection(ifaddr: String, timeout: Int) async -> Bool {
+        if NetworkUtils.testTCP(ip: ifaddr, port: self.gateway.servicePort, timeoutMs: timeout) {
+            return true
+        }
+        let nwResult = await NetworkUtils.probeTCPWithNWConnection(ip: ifaddr, port: self.gateway.servicePort)
+        return nwResult == .reachable || nwResult == .refused
     }
 
     private func ensureDDIMounted() async throws(MinimuxerError) {

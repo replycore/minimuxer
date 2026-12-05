@@ -107,7 +107,7 @@ public protocol MinimuxerAPI: AnyObject {
     func isDDIMounted() async throws -> Bool
 
     func fetchUDID() async throws -> String
-    func testDeviceConnection(ifaddr: String, timeout: Int) -> Bool
+    func testDeviceConnection(ifaddr: String, timeout: Int) async -> Bool
 
     func sendIpaAfc(bundleId: String, ipaBytes: Data) async throws
     func sendAppBundleAfc(bundleId: String, appURL: URL) async throws
@@ -135,8 +135,8 @@ public extension MinimuxerAPI {
         await isReady(withNetworkCheck: withNetworkCheck, withDDIMountCheck: withDDIMountCheck)
     }
 
-    func testDeviceConnection(ifaddr: String) -> Bool {
-        testDeviceConnection(ifaddr: ifaddr, timeout: self.deviceProbeTimeout)
+    func testDeviceConnection(ifaddr: String) async -> Bool {
+        await testDeviceConnection(ifaddr: ifaddr, timeout: self.deviceProbeTimeout)
     }
 
     func dumpProfiles(docsPath: String, mode: ProfileDumpMode = .zip) async throws -> String {

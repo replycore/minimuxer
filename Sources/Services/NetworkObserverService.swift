@@ -104,6 +104,16 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
                 return
                 
             case .localVPN:
+                // Holding the last-known-good peer after a transient
+                // probe failure: leave the endpoint untouched. isReady
+                // re-probes it (raw + NWConnection) on every status
+                // update, so the pill still reports the honest verdict
+                // — holding only stops a single bad sample from wiping
+                // a working endpoint.
+                if await manager.isHoldingLastKnownPeer {
+                    verboseLog("[minimuxer] [net] holding last-known-good peer after transient probe failure, endpoint untouched")
+                    return
+                }
                 verboseLog("[minimuxer] [net] retrive the first uTun vpn interface info")
                 if let info = await manager.vpnIface {
                     verboseLog("""

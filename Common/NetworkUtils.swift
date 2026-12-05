@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import Network
 
 public enum NetworkUtils {
     // Probes whether a TCP port is open on IPv4 or IPv6 with a timeout
@@ -101,8 +102,64 @@ public enum NetworkUtils {
             return isSuccess
         }
 
-        let reason = result == 0 ? "timed out (\(timeoutMs)ms)" : "poll error (result=\(result), revents=0x\(String(pfd.revents, radix: 16)))"
-        verboseLog("[minimuxer] [net] testTCP(\(ip):\(port)) -> failed: \(reason) (took \(elapsedMs)ms)")
+        var socketError: Int32 = 0
+        var errorLen = socklen_t(MemoryLayout<Int32>.size)
+        getsockopt(fd, SOL_SOCKET, SO_ERROR, &socketError, &errorLen)
+        let reason = result == 0 ? "timed out (\(timeoutMs)ms)" : "poll error (result=\(result), revents=0x\(String(pfd.revents, radix: 16)), SO_ERROR=\(socketError) (\(String(cString: strerror(socketError))))"
+        debugLog("[minimuxer] [net] testTCP(\(ip):\(port)) -> failed: \(reason) (took \(elapsedMs)ms)")
         return false
+    }
+
+    /// Outcome of a Network-framework reachability probe.
+    /// `.refused` means the SYN was routed through the tunnel and answered
+    /// with RST (POSIX 61): the path works, nothing is listening on that
+    /// port right now. Same rule as EMProxyImpl.isProbeSuccessful.
+    public enum NWProbeResult: Sendable {
+        case reachable
+        case refused
+        case unreachable
+    }
+
+    public static func probeTCPWithNWConnection(ip: String, port: UInt16, timeoutMs: Int = 1000) async -> NWProbeResult {
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else { return .unreachable }
+        let connection = NWConnection(host: NWEndpoint.Host(ip), port: nwPort, using: .tcp)
+        let states = AsyncStream<NWConnection.State> { continuation in
+            connection.stateUpdateHandler = { state in continuation.yield(state) }
+            continuation.onTermination = { @Sendable _ in connection.cancel() }
+            connection.start(queue: .global())
+        }
+        return await withTaskGroup(of: NWProbeResult.self) { group in
+            group.addTask {
+                for await state in states {
+                    switch state {
+                    case .ready:
+                        connection.cancel()
+                        return .reachable
+                    case .failed(let error):
+                        connection.cancel()
+                        return (error as NSError).code == 61 ? .refused : .unreachable
+                    case .waiting(let error):
+                        if (error as NSError).code == 61 {
+                            connection.cancel()
+                            return .refused
+                        }
+                        continue
+                    case .cancelled:
+                        return .unreachable
+                    default:
+                        continue
+                    }
+                }
+                return .unreachable
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(timeoutMs) * 1_000_000)
+                connection.cancel()
+                return .unreachable
+            }
+            let first = await group.next() ?? .unreachable
+            group.cancelAll()
+            return first
+        }
     }
 }
