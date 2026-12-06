@@ -81,17 +81,28 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
     }
     
     private func handleNetworkChange() async {
-        await refreshEndpoint()
+        // The network path actually changed: the cached peer may be
+        // stale (new tunnel, moved peer), so force a full
+        // re-derivation instead of the cache-first fast path.
+        await refreshEndpoint(forceRediscovery: true)
         
         // Always re-evaluate and publish network change events as is
         debugLog("[minimuxer] [net] dispatching status update to subscribers")
         await onNetworkChanged?()
     }
     
+    // Protocol requirement (`NetworkObserverAPI`): plain polling
+    // refresh, cache-first. The parameterized overload below is the
+    // real implementation; forceRediscovery is only used by internal
+    // callers that know the network path changed.
     func refreshEndpoint() async {
+        await refreshEndpoint(forceRediscovery: false)
+    }
+
+    func refreshEndpoint(forceRediscovery: Bool) async {
         let manager = self.connectionManager
         verboseLog("[minimuxer] [net] refreshing interfaces list and peers")
-        let ifacesChanged = await manager.refresh()
+        let ifacesChanged = await manager.refresh(forceRediscovery: forceRediscovery)
         
         guard ifacesChanged else {
             return

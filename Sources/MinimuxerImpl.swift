@@ -107,7 +107,9 @@ final internal class MinimuxerImpl: MinimuxerAPI {
     
     func bindConnectionConfig(_ binding: ConnectionConfigBinding) async {
         await self.connectionManager.bindConnectionConfig(binding)
-        await self.network.refreshEndpoint()
+        // Fresh bind (start / re-bind after a stale verdict): the
+        // cached peer may be stale, so re-derive once here.
+        await self.network.refreshEndpoint(forceRediscovery: true)
     }
     
     func isReady(withNetworkCheck: Bool, withDDIMountCheck: Bool) async -> Result<Bool, MinimuxerError> {
@@ -365,7 +367,9 @@ final internal class MinimuxerImpl: MinimuxerAPI {
             throw MinimuxerError.invalidPairing(protocol: activeProtocol, reason: "No existing pairing file found in gateway during restart")
         }
         try await restartWith(pairingFile: pairingFile, op: "restart")
-        await self.network.refreshEndpoint()
+        // Services restarted: the cached peer may be stale, so
+        // re-derive once here instead of trusting the cache.
+        await self.network.refreshEndpoint(forceRediscovery: true)
     }
 
     func reinitializePairingData(pairingFile: String) async throws(MinimuxerError) {
